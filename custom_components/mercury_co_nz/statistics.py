@@ -29,6 +29,7 @@ from homeassistant.util.unit_conversion import EnergyConverter
 from .const import (
     DOMAIN,
     NZ_TIMEZONE,
+    STATISTICS_ACCOUNT_ID_WAIT_CYCLES,
     STATISTICS_COST_SUFFIX,
     STATISTICS_ENERGY_SUFFIX,
     STATISTICS_FAILURE_BACKOFF_THRESHOLD,
@@ -106,11 +107,17 @@ class MercuryStatisticsImporter:
         )
         self._id_prefix: str | None = None
         self._consecutive_failures: int = 0
+        self._cycles_without_account_id: int = 0
         self._currency_warning_emitted: bool = False
         self._notification_sent: bool = False
 
         # Load persisted id_prefix in the background so the lock survives restart.
-        self._hass.async_create_task(self._async_load_persisted_prefix())
+        # async_update awaits this task before resolving the prefix (issue #38):
+        # without that, a first cycle that ran before the load finished could
+        # lock and persist a different prefix over the saved one.
+        self._load_task = self._hass.async_create_task(
+            self._async_load_persisted_prefix()
+        )
 
     async def _async_load_persisted_prefix(self) -> None:
         """Rehydrate _id_prefix from disk so the lock holds across HA restarts."""
@@ -448,8 +455,37 @@ class MercuryStatisticsImporter:
         here, with a backoff counter to prevent infinite log spam.
         """
         # 1. Resolve and validate the id_prefix.
+        if self._load_task is not None:
+            await self._load_task
+            self._load_task = None
+
         account_id = coordinator_data.get("bill_account_id")
-        candidate = self._build_id_prefix(account_id, self._email_hash)
+        if account_id:
+            self._cycles_without_account_id = 0
+            candidate = self._build_id_prefix(account_id, self._email_hash)
+        elif self._id_prefix is not None:
+            # Issue #38: the bill call failed this cycle, so Mercury's account
+            # ID is unknown. That isn't an ID change: keep the locked prefix.
+            _LOGGER.debug(
+                "Mercury statistics: account ID unavailable this cycle; "
+                "keeping statistics ID %r",
+                self._id_prefix,
+            )
+            candidate = self._id_prefix
+        else:
+            # Nothing locked yet. Wait for the real account ID rather than
+            # pinning the email-hash fallback because of a short outage; fall
+            # back only if it stays missing (some accounts may never have one).
+            self._cycles_without_account_id += 1
+            if self._cycles_without_account_id < STATISTICS_ACCOUNT_ID_WAIT_CYCLES:
+                _LOGGER.info(
+                    "Mercury statistics: account ID unavailable (attempt %d/%d); "
+                    "deferring Energy Dashboard import",
+                    self._cycles_without_account_id,
+                    STATISTICS_ACCOUNT_ID_WAIT_CYCLES,
+                )
+                return
+            candidate = self._build_id_prefix(None, self._email_hash)
 
         if self._id_prefix is not None and candidate != self._id_prefix:
             _LOGGER.error(
