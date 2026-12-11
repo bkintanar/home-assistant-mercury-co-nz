@@ -50,7 +50,9 @@ export const mercuryLitCore = {
 
   _isEntityAvailable() {
     const entity = this._getEntity();
-    return entity && entity.state !== 'unavailable' && entity.state !== 'unknown';
+    // 'unknown' still renders: cards draw from attributes, not the state, and
+    // since v2.1.3 (#38) a value missing for one cycle is unknown instead of 0.
+    return Boolean(entity) && entity.state !== 'unavailable';
   },
 
   // ===== CHART.JS MANAGEMENT =====

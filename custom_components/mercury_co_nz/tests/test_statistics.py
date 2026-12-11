@@ -411,3 +411,117 @@ async def test_async_update_recorder_unavailable_increments_failure_count(
         assert importer._consecutive_failures == 1
         await importer.async_update(coordinator_data)
         assert importer._consecutive_failures == 2
+
+
+# ----------------------------------------------------------------------------
+# v2.1.3 — issue #38: a failed bill call must not change the statistics ID
+# ----------------------------------------------------------------------------
+
+_DAILY = [{"date": "2026-05-15T00:00:00", "consumption": 24.0, "cost": 12.0}]
+
+
+def _patched_recorder():
+    mock_recorder = MagicMock()
+
+    async def _exec(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    mock_recorder.async_add_executor_job = _exec
+    return (
+        patch(
+            "custom_components.mercury_co_nz.statistics.get_instance",
+            return_value=mock_recorder,
+        ),
+        patch(
+            "custom_components.mercury_co_nz.statistics.get_last_statistics",
+            return_value={},
+        ),
+        patch(
+            "custom_components.mercury_co_nz.statistics.async_add_external_statistics"
+        ),
+    )
+
+
+async def test_issue_38_missing_account_id_keeps_locked_prefix(hass, caplog) -> None:
+    """Bill API down (no bill_account_id): keep importing under the locked ID,
+    with no 'ID changed' error."""
+    importer = MercuryStatisticsImporter(hass, "test@example.com")
+    await hass.async_block_till_done()
+    importer._id_prefix = "acc1"
+
+    get_instance_p, last_p, add_p = _patched_recorder()
+    with get_instance_p, last_p, add_p as mock_add, caplog.at_level("ERROR"):
+        await importer.async_update({"extended_daily_usage_history": _DAILY})
+
+    assert not any("ID changed" in rec.message for rec in caplog.records)
+    stat_ids = sorted(c.args[1]["statistic_id"] for c in mock_add.call_args_list)
+    assert stat_ids == [
+        f"{DOMAIN}:acc1_energy_consumption",
+        f"{DOMAIN}:acc1_energy_cost",
+    ]
+    assert importer._id_prefix == "acc1"
+
+
+async def test_issue_38_first_run_defers_instead_of_locking_fallback(hass) -> None:
+    """No lock yet and no account ID: don't pin the email-hash fallback during
+    an outage. Lock the real ID once it arrives."""
+    importer = MercuryStatisticsImporter(hass, "test@example.com")
+    await hass.async_block_till_done()
+
+    get_instance_p, last_p, add_p = _patched_recorder()
+    with get_instance_p, last_p, add_p as mock_add:
+        await importer.async_update({"extended_daily_usage_history": _DAILY})
+        mock_add.assert_not_called()
+        assert importer._id_prefix is None
+
+        await importer.async_update(
+            {"bill_account_id": "ACC1", "extended_daily_usage_history": _DAILY}
+        )
+
+    assert importer._id_prefix == "acc1"
+    assert mock_add.call_count == 2
+
+
+async def test_issue_38_falls_back_to_email_hash_after_waiting(hass) -> None:
+    """An account that never reports an ID still gets statistics, under the
+    email-hash fallback, once the wait is over."""
+    from custom_components.mercury_co_nz.const import STATISTICS_ACCOUNT_ID_WAIT_CYCLES
+
+    importer = MercuryStatisticsImporter(hass, "test@example.com")
+    await hass.async_block_till_done()
+
+    get_instance_p, last_p, add_p = _patched_recorder()
+    with get_instance_p, last_p, add_p as mock_add:
+        for _ in range(STATISTICS_ACCOUNT_ID_WAIT_CYCLES - 1):
+            await importer.async_update({"extended_daily_usage_history": _DAILY})
+        mock_add.assert_not_called()
+        await importer.async_update({"extended_daily_usage_history": _DAILY})
+
+    assert importer._id_prefix == f"acct_{importer._email_hash}"
+    assert mock_add.call_count == 2
+
+
+async def test_issue_38_persisted_prefix_loaded_before_first_update(
+    hass, hass_storage
+) -> None:
+    """Startup race: the first update can run before the background Store load
+    finishes. It must wait for the saved lock instead of overwriting it."""
+    importer_key = MercuryStatisticsImporter(hass, "test@example.com")._store.key
+    await hass.async_block_till_done()
+    hass_storage[importer_key] = {
+        "version": 1,
+        "key": importer_key,
+        "data": {"id_prefix": "acc1", "first_seen": "2026-01-01T00:00:00+00:00"},
+    }
+
+    importer = MercuryStatisticsImporter(hass, "test@example.com")
+    # Deliberately NO async_block_till_done: update straight away, with the
+    # bill call failing (no bill_account_id) as on a bad restart.
+    get_instance_p, last_p, add_p = _patched_recorder()
+    with get_instance_p, last_p, add_p as mock_add:
+        await importer.async_update({"extended_daily_usage_history": _DAILY})
+
+    assert importer._id_prefix == "acc1"
+    stat_ids = sorted(c.args[1]["statistic_id"] for c in mock_add.call_args_list)
+    assert stat_ids[0] == f"{DOMAIN}:acc1_energy_consumption"
+    assert hass_storage[importer_key]["data"]["id_prefix"] == "acc1"
