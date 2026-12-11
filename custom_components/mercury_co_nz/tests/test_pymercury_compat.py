@@ -168,3 +168,25 @@ def test_wrapper_token_expiry_strings_unchanged() -> None:
     wrapper = (Path(__file__).resolve().parents[1] / "mercury_api.py").read_text()
     assert '"Tokens expired"' in wrapper
     assert '"refresh failed"' in wrapper
+
+
+def test_flex_rates_peak_off_peak_usage_is_parsed() -> None:
+    """Issue #35: Flex Rates (time-of-use) accounts get usage split into
+    'peak'/'off-peak' groups. pymercury < 1.1.6 dropped those and parsed zero
+    points, so daily/hourly usage read 0. Needs mercury-co-nz-api >= 1.1.6
+    (the manifest pin); the wrapper reads `daily_usage` and the totals."""
+    from pymercury.api.models.electricity import ElectricityUsage
+
+    day = "2026-11-28T00:00:00+13:00"
+    usage = ElectricityUsage({
+        "usage": [
+            {"label": "peak", "data": [{"date": day, "consumption": 7.87, "cost": 4.12}]},
+            {"label": "off-peak", "data": [{"date": day, "consumption": 13.98, "cost": 4.61}]},
+        ]
+    })
+
+    assert len(usage.daily_usage) == 1
+    assert usage.daily_usage[0]["date"] == day
+    assert usage.daily_usage[0]["consumption"] == pytest.approx(21.85)
+    assert usage.daily_usage[0]["cost"] == pytest.approx(8.73)
+    assert usage.total_usage == pytest.approx(21.85)
