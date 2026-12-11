@@ -371,6 +371,109 @@ ICP_SCOPED_SENSOR_TYPES: Final[frozenset[str]] = frozenset({
     "plan_is_pending_plan_change",
 })
 
+# Tariff and source diagnostics: missing data stays unknown, never zero.
+TARIFF_SENSOR_TYPES = {
+    "plan_day_rate": {
+        "name": "Day Rate",
+        "unit": "NZD/kWh",
+        "state_class": "measurement",
+        "icon": "mdi:white-balance-sunny",
+    },
+    "plan_night_rate": {
+        "name": "Night Rate",
+        "unit": "NZD/kWh",
+        "state_class": "measurement",
+        "icon": "mdi:weather-night",
+    },
+    # Flex Rates (time-of-use) plans (#41).
+    "plan_peak_rate": {
+        "name": "Peak Rate",
+        "unit": "NZD/kWh",
+        "state_class": "measurement",
+        "icon": "mdi:arrow-up-bold-circle-outline",
+    },
+    "plan_off_peak_rate": {
+        "name": "Off-Peak Rate",
+        "unit": "NZD/kWh",
+        "state_class": "measurement",
+        "icon": "mdi:arrow-down-bold-circle-outline",
+    },
+    # Mercury's own billed peak/off-peak split of the latest day (#41).
+    "latest_daily_peak_usage": {
+        "name": "Latest Daily Peak Usage",
+        "unit": "kWh",
+        "icon": "mdi:flash",
+        "device_class": "energy",
+        "state_class": "total",
+    },
+    "latest_daily_off_peak_usage": {
+        "name": "Latest Daily Off-Peak Usage",
+        "unit": "kWh",
+        "icon": "mdi:flash-outline",
+        "device_class": "energy",
+        "state_class": "total",
+    },
+    "latest_daily_peak_cost": {
+        "name": "Latest Daily Peak Cost",
+        "unit": "$",
+        "icon": "mdi:cash",
+        "device_class": "monetary",
+        "state_class": "total",
+    },
+    "latest_daily_off_peak_cost": {
+        "name": "Latest Daily Off-Peak Cost",
+        "unit": "$",
+        "icon": "mdi:cash",
+        "device_class": "monetary",
+        "state_class": "total",
+    },
+    "tariff_period": {
+        "name": "Tariff Period",
+        "unit": None,
+        "icon": "mdi:clock-outline",
+    },
+    "usage_latest_reading": {
+        "entity_category": "diagnostic",
+        "name": "Latest Reading Time",
+        "unit": None,
+        "icon": "mdi:calendar-clock",
+        "device_class": "timestamp",
+    },
+    "usage_read_type": {
+        "entity_category": "diagnostic",
+        "name": "Latest Reading Type",
+        "unit": None,
+        "icon": "mdi:check-decagram",
+    },
+    "meter_register_count": {
+        "entity_category": "diagnostic",
+        "name": "Meter Registers",
+        "unit": None,
+        "icon": "mdi:counter",
+    },
+}
+SENSOR_TYPES.update(TARIFF_SENSOR_TYPES)
+ICP_SCOPED_SENSOR_TYPES = frozenset(ICP_SCOPED_SENSOR_TYPES | TARIFF_SENSOR_TYPES.keys())
+
+# Plan-dependent sensors: created only for meters whose plan has these rates,
+# so other accounts don't get permanently-unknown entities (same idea as the
+# gas gate below). If plan data was unavailable at setup they are created
+# anyway rather than silently dropped.
+DAY_NIGHT_SENSOR_TYPES: Final[frozenset[str]] = frozenset({
+    "plan_day_rate",
+    "plan_night_rate",
+})
+PEAK_OFF_PEAK_SENSOR_TYPES: Final[frozenset[str]] = frozenset({
+    "plan_peak_rate",
+    "plan_off_peak_rate",
+    "latest_daily_peak_usage",
+    "latest_daily_off_peak_usage",
+    "latest_daily_peak_cost",
+    "latest_daily_off_peak_cost",
+})
+# Only meaningful once the user has enabled a tariff schedule for the meter.
+SCHEDULE_SENSOR_TYPES: Final[frozenset[str]] = frozenset({"tariff_period"})
+
 # Gas-only sensor types (v2.1.1, #27). Skipped entirely for accounts with no gas
 # service — electricity-only customers were getting two permanently-0 entities.
 # Declarative set rather than a `gas_` string match: bill_gas_amount doesn't

@@ -11,6 +11,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.helpers.event import async_track_utc_time_change
+from homeassistant.util import dt as dt_util
 
 from .const import (
     DOMAIN,
@@ -21,7 +23,12 @@ from .const import (
     CONF_EMAIL,
     CHART_ATTRIBUTE_DAILY_DAYS,
     CHART_ATTRIBUTE_HOURLY_HOURS,
+    TARIFF_SENSOR_TYPES,
+    DAY_NIGHT_SENSOR_TYPES,
+    PEAK_OFF_PEAK_SENSOR_TYPES,
+    SCHEDULE_SENSOR_TYPES,
 )
+from .tariff import CONF_TARIFF_SCHEDULES, PERIOD_RATE_KEYS, schedule_from_options
 from .coordinator import MercuryDataUpdateCoordinator
 from .statistics import _sanitize_for_key
 
@@ -80,9 +87,14 @@ async def async_setup_entry(
         )
 
     # ICP-scoped sensors — one instance per electricity ICP × ICP-scoped types
+    skipped_tariff = 0
     for service in coordinator._discovered_electricity_services:
         is_primary = service.service_id == coordinator._primary_service_id
+        unused = _unused_tariff_sensor_types(coordinator, config_entry, service.service_id, is_primary)
+        skipped_tariff += len(unused)
         for sensor_type in ICP_SCOPED_SENSOR_TYPES:
+            if sensor_type in unused:
+                continue
             entities.append(
                 MercurySensor(
                     coordinator, sensor_type, name, email, config_entry,
@@ -97,13 +109,46 @@ async def async_setup_entry(
     if skip_gas:
         account_scoped -= len(GAS_SENSOR_TYPES)
     _LOGGER.info(
-        "Mercury CO NZ: registered %d entities (account-scoped: %d, ICP-scoped: %d × %d ICPs)%s",
+        "Mercury CO NZ: registered %d entities (account-scoped: %d, ICP-scoped: up to %d × %d ICPs, "
+        "%d tariff sensors not used by these plans)%s",
         len(entities),
         account_scoped,
         len(ICP_SCOPED_SENSOR_TYPES),
         len(coordinator._discovered_electricity_services),
+        skipped_tariff,
         "; no gas service on this account, gas sensors skipped" if skip_gas else "",
     )
+
+
+def _unused_tariff_sensor_types(coordinator, config_entry, service_id, is_primary) -> set[str]:
+    """Tariff sensors this meter's plan can never fill, so aren't created.
+
+    Day/night rates only for plans with day/night rates, peak/off-peak only
+    for Flex Rates plans, and the period sensor only once a schedule is
+    enabled (saving a schedule reloads the entry). If the plan couldn't be
+    read at setup, every sensor is created rather than silently dropped.
+    """
+    data = coordinator.data or {}
+    prefix = "" if is_primary else f"icp_{_sanitize_for_key(service_id)}_"
+
+    def value(key):
+        return data.get(prefix + key)
+
+    unused: set[str] = set()
+    schedule_options = config_entry.options.get(CONF_TARIFF_SCHEDULES, {}).get(service_id)
+    if not (schedule_options or {}).get("enabled"):
+        unused |= SCHEDULE_SENSOR_TYPES
+    if value("plan_unit_rates") is None:
+        return unused  # plan unknown: keep the rate sensors
+    if value("plan_day_rate") is None and value("plan_night_rate") is None:
+        unused |= DAY_NIGHT_SENSOR_TYPES
+    has_peak = any(
+        value(key) is not None
+        for key in ("plan_peak_rate", "plan_off_peak_rate", "latest_daily_peak_usage", "latest_daily_off_peak_usage")
+    )
+    if not has_peak:
+        unused |= PEAK_OFF_PEAK_SENSOR_TYPES
+    return unused
 
 
 class MercurySensor(CoordinatorEntity, SensorEntity):
@@ -199,6 +244,42 @@ class MercurySensor(CoordinatorEntity, SensorEntity):
         self._attr_icon = sensor_config["icon"]
         self._attr_device_class = sensor_config.get("device_class")
         self._attr_state_class = sensor_config.get("state_class")
+        self._attr_entity_category = sensor_config.get("entity_category")
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        if self._sensor_type in ("plan_anytime_rate", "tariff_period"):
+            # Switch locally at the boundary without waiting for a cloud poll:
+            # re-evaluate on every minute, so a 21:30 change lands at 21:30.
+            self.async_on_remove(async_track_utc_time_change(
+                self.hass, self._async_tariff_tick, second=0))
+
+    async def _async_tariff_tick(self, now):
+        self.async_write_ha_state()
+
+    def _icp_value(self, key):
+        if self._service_id is not None and not self._is_primary:
+            key = f"icp_{_sanitize_for_key(self._service_id)}_{key}"
+        return (self.coordinator.data or {}).get(key)
+
+    def _tariff_schedule(self):
+        try:
+            return schedule_from_options(
+                self._config_entry.options.get(CONF_TARIFF_SCHEDULES, {}).get(self._service_id))
+        except (KeyError, ValueError, TypeError):
+            return None
+
+    def _has_time_of_use_rates(self):
+        return any(self._icp_value(key) is not None for key in PERIOD_RATE_KEYS.values())
+
+    def _current_rate(self, period):
+        """The price now. A plan with day/night or peak/off-peak rates needs
+        a schedule to know which applies; without one it stays unknown."""
+        if period is not None:
+            return self._icp_value(PERIOD_RATE_KEYS[period])
+        if self._has_time_of_use_rates():
+            return None
+        return self._icp_value("plan_anytime_rate")
 
     @property
     def device_info(self):
@@ -283,6 +364,14 @@ class MercurySensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self):
         """Return the state of the sensor."""
+        if self._sensor_type in ("plan_anytime_rate", "tariff_period"):
+            schedule = self._tariff_schedule()
+            period = schedule.period(dt_util.utcnow()) if schedule else None
+            if self._sensor_type == "tariff_period":
+                return period
+            return self._current_rate(period)
+        if self._sensor_type in TARIFF_SENSOR_TYPES:
+            return self._icp_value(self._sensor_type)
         # Issue #38: missing data is unknown (None), never 0. A false 0 on a
         # total/total_increasing sensor looks like a meter reset, and the
         # recorder then counts the next real value again in long-term
@@ -370,6 +459,28 @@ class MercurySensor(CoordinatorEntity, SensorEntity):
         """Return additional state attributes for graphing."""
         if not self.coordinator.data:
             return {}
+
+        if self._sensor_type == "meter_register_count":
+            return {"registers": self._icp_value("meter_registers") or [],
+                    "source": "Mercury billed meter readings; not live counters"}
+        if self._sensor_type in (
+            "plan_current_plan_name", "plan_day_rate", "plan_night_rate", "plan_peak_rate",
+            "plan_off_peak_rate", "plan_anytime_rate", "tariff_period", "plan_is_pending_plan_change",
+        ):
+            schedule = self._tariff_schedule()
+            return {key: self._icp_value(f"plan_{key}") for key in (
+                "unit_rates", "generation_rates", "other_charges", "plan_code",
+                "plan_name", "is_time_of_use", "plan_change_date", "is_pending_plan_change")} | {
+                "schedule": self._config_entry.options.get(CONF_TARIFF_SCHEDULES, {}).get(self._service_id),
+                "schedule_source": "user_configured",
+                "schedule_status": "configured" if schedule else "not_configured",
+                "calculated_usage": self._icp_value("tariff_usage_details") or {},
+                "current_rate_source": (
+                    "user_schedule" if schedule
+                    else "needs_schedule" if self._has_time_of_use_rates()
+                    else "mercury_plan_price"
+                ),
+            }
 
         attributes = {}
 
