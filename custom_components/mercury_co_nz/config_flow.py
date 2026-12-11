@@ -15,7 +15,8 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .const import DOMAIN, CONF_EMAIL, CONF_ICP
 from .mercury_api import MercuryAPI
 from .network_tariffs import MANUAL, NETWORK_TARIFFS, REVIEWED
-from .tariff import CONF_TARIFF_SCHEDULES, Schedule
+from .statistics import _sanitize_for_key
+from .tariff import CONF_TARIFF_SCHEDULES, KIND_PEAK_OFF_PEAK, PeakSchedule, Schedule
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -293,7 +294,91 @@ class MercuryOptionsFlow(config_entries.OptionsFlow):
                 self._tariff_meter, {}
             )
         )
+        # Flex Rates plans get peak/off-peak windows (#41); everything else
+        # keeps the day/night form with its network presets.
+        if (
+            self._tariff_values.get("kind") == KIND_PEAK_OFF_PEAK
+            or self._meter_has_peak_rates(self._tariff_meter)
+        ):
+            return await self.async_step_tariff_peak()
         return await self.async_step_tariff_network()
+
+    def _meter_has_peak_rates(self, service_id: str) -> bool:
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+        data = getattr(coordinator, "data", None)
+        if not isinstance(data, dict):
+            return False
+        prefix = (
+            ""
+            if service_id == getattr(coordinator, "_primary_service_id", None)
+            else f"icp_{_sanitize_for_key(service_id)}_"
+        )
+        return any(
+            data.get(prefix + key) is not None
+            for key in ("plan_peak_rate", "plan_off_peak_rate")
+        )
+
+    async def async_step_tariff_peak(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Peak windows for a Flex Rates meter; every other time is off-peak.
+
+        Only the current-rate and period sensors use these. Usage is split by
+        Mercury itself, so no hours are assumed or classified here.
+        """
+        # Don't carry a day/night schedule's hours into a peak schedule.
+        previous = (
+            self._tariff_values
+            if self._tariff_values.get("kind") == KIND_PEAK_OFF_PEAK
+            else {}
+        )
+        values = {**previous, "kind": KIND_PEAK_OFF_PEAK}
+        errors = {}
+        if user_input is not None:
+            values.update(user_input)
+            try:
+                PeakSchedule.from_options(values)
+            except (KeyError, ValueError, TypeError):
+                errors["base"] = "invalid_peak_windows"
+            else:
+                schedules = dict(
+                    self.config_entry.options.get(CONF_TARIFF_SCHEDULES, {})
+                )
+                schedules[self._tariff_meter] = values
+                return self.async_create_entry(
+                    title="",
+                    data={
+                        **self.config_entry.options,
+                        CONF_TARIFF_SCHEDULES: schedules,
+                    },
+                )
+        self._tariff_values = values
+        return self.async_show_form(
+            step_id="tariff_peak",
+            errors=errors,
+            description_placeholders={"meter": self._meter_choices()[self._tariff_meter]},
+            data_schema=vol.Schema(
+                {
+                    vol.Required("enabled", default=values.get("enabled", False)): bool,
+                    vol.Optional(
+                        "peak_windows",
+                        default=values.get("peak_windows", vol.UNDEFINED),
+                    ): str,
+                    vol.Required(
+                        "weekend_off_peak",
+                        default=values.get("weekend_off_peak", False),
+                    ): bool,
+                    vol.Required(
+                        "time_zone", default=values.get("time_zone", "Pacific/Auckland")
+                    ): vol.In(
+                        {
+                            "Pacific/Auckland": "New Zealand local time (follows daylight saving)",
+                            "Etc/GMT-12": "Fixed NZ standard time (UTC+12 all year)",
+                        }
+                    ),
+                }
+            ),
+        )
 
     async def async_step_tariff_network(
         self, user_input: dict[str, Any] | None = None

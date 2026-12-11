@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 from typing import Any
 
@@ -603,6 +604,11 @@ class MercuryAPI:
 
         return round(numeric, 6) if math.isfinite(numeric) else None
 
+    @staticmethod
+    def _rate_name(name: Any) -> str:
+        """'Off peak', 'OFF_PEAK' and 'off-peak' all become 'off-peak'."""
+        return re.sub(r"[\s_-]+", "-", str(name or "").strip().casefold())
+
     def _normalize_plans_data(self, plans_data: Any) -> dict[str, Any]:
         """Normalize ElectricityPlans data to a flat dict.
 
@@ -662,8 +668,17 @@ class MercuryAPI:
             normalized["plan_code"] = current.get("displayPlanId") or current.get("planId")
             normalized["plan_name"] = current.get("planName") or current.get("name")
             normalized["is_time_of_use"] = current.get("isTouPlan")
-            for period in ("day", "night"):
-                matches = [r["rate"] for r in unit_rates if r["name"].strip().lower() in (period, f"tui {period}")]
+            # Named unit rates. Exactly one match is required; an ambiguous plan
+            # (two "Day" rows) leaves the rate unknown rather than guessing.
+            # Flex Rates plans name theirs "Peak" and "Off-peak" (#41).
+            names = {
+                "day": ("day", "tui-day"),
+                "night": ("night", "tui-night"),
+                "peak": ("peak",),
+                "off_peak": ("off-peak", "offpeak"),
+            }
+            for period, accepted in names.items():
+                matches = [r["rate"] for r in unit_rates if self._rate_name(r["name"]) in accepted]
                 normalized[f"{period}_rate"] = matches[0] if len(matches) == 1 else None
 
             _LOGGER.debug("Normalized plans data: %s", normalized)
@@ -799,34 +814,48 @@ class MercuryAPI:
             _LOGGER.error("❌ Error normalizing usage content data: %s", exc)
             return {}
 
+    # Meter registers are billed readings, not live counters: refresh every
+    # six hours, and after a failure wait an hour before asking again.
+    _METER_REGISTER_TTL = 6 * 3600
+    _METER_REGISTER_RETRY = 3600
+
     async def _get_meter_registers(self, customer_id, account_id, service_id):
         cache = getattr(self, "_meter_cache", None)
         if cache is None:
             self._meter_cache = cache = {}
         key = (customer_id, account_id, service_id)
         previous = cache.get(key)
-        if previous and time.monotonic() - previous[0] < 6 * 3600:
+        now = time.monotonic()
+        if previous and now < previous[0]:
             return previous[1]
         method = getattr(self._client._api_client, "get_electricity_meter_reads", None)
         if method is None:
             return {}
+        # On failure keep the last good readings (they are dated by read_at)
+        # and back off, rather than retrying the optional endpoint every poll.
+        stale = previous[1] if previous else {}
         try:
             reads = await asyncio.get_running_loop().run_in_executor(None, method, customer_id, account_id, service_id)
-            if reads is None:
-                return {}
-            raw = reads.raw_data
+            raw = reads.raw_data if reads is not None else None
             meters = raw.get("meterReads", []) if isinstance(raw, dict) else raw
+            if not isinstance(meters, list):
+                raise ValueError("no meter reads in response")
             # Allowlist fields: do not copy raw account/address data into HA.
             registers = [{"meter": meter.get("meterNumber"), "register": row.get("registerNumber"),
                           "reading": row.get("lastReading"), "read_at": row.get("lastReadDate"),
                           "read_type": row.get("lastReadType")}
                          for meter in meters for row in meter.get("registers", [])]
-            result = {"meter_register_count": len(registers), "meter_registers": registers}
-            cache[key] = (time.monotonic(), result)
-            return result
-        except Exception:  # Optional endpoint must not interrupt usage collection.
-            _LOGGER.warning("Could not refresh Mercury meter registers for service %s", service_id)
-            return {}
+        except Exception as exc:  # Optional endpoint must not interrupt usage collection.
+            if not previous or previous[2]:
+                _LOGGER.warning(
+                    "Could not refresh Mercury meter registers for service %s (%s); retrying in an hour",
+                    service_id, type(exc).__name__,
+                )
+            cache[key] = (now + self._METER_REGISTER_RETRY, stale, False)
+            return stale
+        result = {"meter_register_count": len(registers), "meter_registers": registers}
+        cache[key] = (now + self._METER_REGISTER_TTL, result, True)
+        return result
 
     async def get_usage_data(self, _retry_count: int = 0) -> dict[str, dict[str, Any]]:
         """Get usage data per electricity ICP (v2.0.0 multi-ICP).
@@ -1043,6 +1072,32 @@ class MercuryAPI:
             _LOGGER.error("Mercury gas usage fetch failed: %s", exc, exc_info=True)
             return {}
 
+    def _latest_rate_period_split(self, usage: Any) -> dict[str, Any]:
+        """Latest day's peak/off-peak kWh and cost, as Mercury reported them.
+
+        pymercury (>=1.1.6) keeps each period's values under ``rate_periods``
+        on ``usage_data`` points (``daily_usage`` doesn't copy it). Labels are
+        Mercury's own, e.g. "peak" and "off-peak".
+        """
+        points = getattr(usage, "usage_data", None)
+        if not isinstance(points, list) or not points or not isinstance(points[-1], dict):
+            return {}
+        periods = points[-1].get("rate_periods")
+        if not isinstance(periods, dict):
+            return {}
+        result = {}
+        for label, values in periods.items():
+            name = {"peak": "peak", "off-peak": "off_peak", "offpeak": "off_peak"}.get(
+                self._rate_name(label)
+            )
+            if name is None or not isinstance(values, dict):
+                continue
+            for field, suffix in (("consumption", "usage"), ("cost", "cost")):
+                value = values.get(field)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                    result[f"latest_daily_{name}_{suffix}"] = round(value, DECIMAL_PLACES)
+        return result
+
     def _process_electricity_usage(self, usage: Any) -> dict[str, Any]:
         """Process ElectricityUsage object into normalized sensor data."""
         normalized_data = {}
@@ -1061,6 +1116,11 @@ class MercuryAPI:
             else:
                 normalized_data["latest_daily_usage"] = FALLBACK_ZERO
                 normalized_data["latest_daily_cost"] = FALLBACK_ZERO
+
+            # Flex Rates (#41): Mercury's own billed peak/off-peak split of the
+            # latest day. Only present on time-of-use accounts; elsewhere the
+            # keys stay absent so the sensors read unknown, never 0.
+            normalized_data.update(self._latest_rate_period_split(usage))
 
             # Temperature data
             if usage.average_temperature is not None:

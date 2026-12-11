@@ -197,40 +197,123 @@ async def test_local_timer_writes_state_without_cloud_call():
     sensor.coordinator.async_request_refresh.assert_not_called()
 
 
-async def test_history_corrections_retry_restart_and_schedule_isolation(hass):
-    hass.set_state(CoreState.running)
-    history = TariffHistory(hass, "entry", "meter-1")
-    history.store = SimpleNamespace(
+class FakeRecorder:
+    """Keeps imported rows the way the recorder does: upsert by start hour."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def add(self, hass, meta, rows):
+        saved = self.rows.setdefault(meta["statistic_id"], {})
+        saved.update({row["start"]: row["sum"] for row in rows})
+
+    async def last_start(self, statistic_id):
+        rows = self.rows.get(statistic_id)
+        return int(max(rows).timestamp()) if rows else None
+
+    def final_sum(self, statistic_id):
+        rows = self.rows[statistic_id]
+        return rows[max(rows)]
+
+
+def fake_store():
+    return SimpleNamespace(
         key="test_meter_1",
         async_load=AsyncMock(return_value=None),
         async_save=AsyncMock(),
     )
+
+
+async def test_history_imports_only_from_changed_hour(hass):
+    """Review fix: a correction re-imports from that hour on, not everything."""
+    hass.set_state(CoreState.running)
+    history = TariffHistory(hass, "entry", "meter-1")
+    history.store = fake_store()
+    recorder = FakeRecorder()
     rows = day_records("2026-11-15")
     target = "custom_components.mercury_co_nz.tariff_history"
     with (
-        patch(target + ".get_instance"),
-        patch(target + ".async_add_external_statistics") as add,
+        patch(target + ".async_add_external_statistics", side_effect=recorder.add) as add,
+        patch.object(history, "_async_last_start", side_effect=recorder.last_start),
     ):
         result = await history.async_update(rows, OPTIONS)
+        ids = result["tariff_usage_details"]["statistic_ids"]
         assert add.call_count == 2
-        assert add.call_args_list[-1].args[2][-1]["sum"] == 10
-        old_id = add.call_args_list[0].args[1]["statistic_id"]
+        assert recorder.final_sum(ids["day"]) == 14
+        assert recorder.final_sum(ids["night"]) == 10
+        assert history.store.async_save.call_count == 1
+
+        # Nothing new: nothing imported, nothing written.
         await history.async_update(rows, OPTIONS)
         assert add.call_count == 2
-        rows[0]["consumption"] = 3
+        assert history.store.async_save.call_count == 1
+
+        # Correct the 20:00 (day) hour: only 20:00-23:00 are sent again.
+        rows[20]["consumption"] = 3
         await history.async_update(rows, OPTIONS)
         assert add.call_count == 4
-        assert add.call_args_list[-1].args[2][-1]["sum"] == 12
-        await history.async_update(rows, {**OPTIONS, "night_start": "22:00"})
-        assert add.call_args_list[-2].args[1]["statistic_id"] != old_id
-        assert add.call_args_list[-1].args[2][-1]["sum"] == 11
-        await history.async_update(rows, {})
-        assert add.call_count == 6
-        # Replay after restart repairs a lost recorder queue, with identical sums.
-        history.submitted = None
+        assert len(add.call_args_list[-1].args[2]) == 4
+        assert recorder.final_sum(ids["day"]) == 16
+        assert recorder.final_sum(ids["night"]) == 10
+
+        # The recorder lost its last five rows (e.g. a crash before commit):
+        # they are sent again with the same sums.
+        for statistic_id in ids.values():
+            for start in sorted(recorder.rows[statistic_id])[-5:]:
+                del recorder.rows[statistic_id][start]
         await history.async_update(rows, OPTIONS)
-        assert add.call_count == 8
-        assert add.call_args_list[-1].args[2][-1]["sum"] == 12
+        assert len(add.call_args_list[-1].args[2]) == 5
+        assert recorder.final_sum(ids["day"]) == 16
+
+        # A changed schedule gets new statistic IDs and its own sums.
+        result = await history.async_update(rows, {**OPTIONS, "night_start": "22:00"})
+        new_ids = result["tariff_usage_details"]["statistic_ids"]
+        assert new_ids["night"] != ids["night"]
+        assert recorder.final_sum(new_ids["night"]) == 9
+        assert recorder.final_sum(new_ids["day"]) == 17
+
+
+async def test_history_not_stored_without_day_night_schedule(hass):
+    """Review fix: readings are only kept for meters that use them."""
+    hass.set_state(CoreState.running)
+    history = TariffHistory(hass, "entry", "meter-1")
+    history.store = fake_store()
+    rows = day_records("2026-11-15")
+    peak = {"kind": "peak_off_peak", "enabled": True, "peak_windows": "07:00-11:00"}
+    for options in (None, {}, {**OPTIONS, "enabled": False}, peak):
+        result = await history.async_update(rows, options)
+        assert result["usage_latest_reading"] is not None
+        assert "statistic_ids" not in result["tariff_usage_details"]
+    history.store.async_load.assert_not_called()
+    history.store.async_save.assert_not_called()
+
+
+async def test_pruned_hours_keep_sums_continuous(hass):
+    """Review fix: old hours are dropped from storage but stay in the sums."""
+    hass.set_state(CoreState.running)
+    history = TariffHistory(hass, "entry", "meter-1")
+    history.store = fake_store()
+    recorder = FakeRecorder()
+    rows = day_records("2026-11-15") + day_records("2026-11-16")
+    target = "custom_components.mercury_co_nz.tariff_history"
+    with (
+        patch(target + ".async_add_external_statistics", side_effect=recorder.add),
+        patch.object(history, "_async_last_start", side_effect=recorder.last_start),
+    ):
+        result = await history.async_update(rows, OPTIONS)
+        ids = result["tariff_usage_details"]["statistic_ids"]
+        assert recorder.final_sum(ids["day"]) == 28
+        assert history.saved["series"]["base"] == {}
+        # A day later the first day falls out of the retention window.
+        day_two = int(datetime.fromisoformat("2026-11-16T00:00:00+13:00").timestamp())
+        with patch(target + "._retention_cutoff", return_value=day_two):
+            rows[30]["consumption"] = 2  # 06:00 on day two (night)
+            await history.async_update(rows, OPTIONS)
+        assert len(history.saved["hours"]) == 24
+        base = history.saved["series"]["base"]
+        assert {period: float(total) for period, total in base.items()} == {"day": 14, "night": 10}
+        assert recorder.final_sum(ids["day"]) == 28
+        assert recorder.final_sum(ids["night"]) == 21
 
 
 async def test_startup_never_waits_for_recorder(hass):
@@ -304,13 +387,18 @@ async def test_registers_are_separate_cached_readings_not_day_night_guesses():
     api._client._api_client.get_electricity_meter_reads.assert_called_once()
 
 
-async def test_real_recorder_accepts_backfill_and_corrections(recorder_mock, hass):
+async def test_real_recorder_accepts_backfill_and_corrections(recorder_mock, hass, request):
     """Use HA's real import/read path, not just a mocked statistics writer."""
     from homeassistant.components.recorder.statistics import statistics_during_period
 
     hass.set_state(CoreState.running)
     history = TariffHistory(hass, "entry", "meter-1")
     rows = day_records("2026-04-05")
+    keep_all = patch(
+        "custom_components.mercury_co_nz.tariff_history._retention_cutoff", return_value=0
+    )
+    keep_all.start()
+    request.addfinalizer(keep_all.stop)
     result = await history.async_update(rows, OPTIONS)
     await recorder_mock.async_block_till_done()
     ids = result["tariff_usage_details"]["statistic_ids"]
@@ -437,46 +525,43 @@ async def test_five_meters_keep_independent_schedules_and_visibility(hass):
     assert visibility["data"]["tariff_schedules"] == result["data"]["tariff_schedules"]
 
 
-async def test_retired_summaries_removed_without_changing_other_entities(hass):
-    import hashlib
-    from homeassistant.helpers import entity_registry as er
+async def test_tariff_sensors_only_created_where_the_plan_uses_them(hass):
+    """Flex meters get peak/off-peak sensors, not day/night ones (and the
+    reverse); the period sensor waits for a schedule; and a meter whose plan
+    couldn't be read keeps every sensor rather than losing real ones."""
     from custom_components.mercury_co_nz.sensor import async_setup_entry
 
-    email = "test@example.com"
-    prefix = hashlib.md5(email.encode()).hexdigest()[:8]
-    entry = MockConfigEntry(domain="mercury_co_nz", data={"email": email})
+    entry = MockConfigEntry(
+        domain="mercury_co_nz",
+        data={"email": "test@example.com"},
+        options={"tariff_schedules": {"unknown": {**OPTIONS}}},
+    )
     entry.add_to_hass(hass)
-    other = MockConfigEntry(domain="mercury_co_nz", data={"email": "other@example.com"})
-    other.add_to_hass(hass)
-    registry = er.async_get(hass)
-
-    def register(uid, config_entry=entry):
-        return registry.async_get_or_create(
-            "sensor", "mercury_co_nz", uid, config_entry=config_entry
-        )
-
-    retired = [
-        register(f"{prefix}_tariff_day_usage"),
-        register(f"{prefix}_second_tariff_night_usage"),
-    ]
-    current = register(f"{prefix}_plan_anytime_rate")
-    untouched = register(f"{prefix}_other_tariff_day_usage", other)
+    services = [SimpleNamespace(service_id=sid) for sid in ("flex", "daynight", "unknown")]
     hass.data.setdefault("mercury_co_nz", {})[entry.entry_id] = SimpleNamespace(
         _discovered=True,
         last_update_success=True,
         _discovered_gas_services=[],
-        _discovered_electricity_services=[SimpleNamespace(service_id="home")],
-        _primary_service_id="home",
+        _discovered_electricity_services=services,
+        _primary_service_id="flex",
+        data={
+            "plan_unit_rates": [{"name": "Peak"}, {"name": "Off-peak"}],
+            "plan_peak_rate": 0.35,
+            "plan_off_peak_rate": 0.18,
+            "icp_daynight_plan_unit_rates": [{"name": "Day"}, {"name": "Night"}],
+            "icp_daynight_plan_day_rate": 0.27,
+            "icp_daynight_plan_night_rate": 0.16,
+        },
     )
     added = []
     await async_setup_entry(hass, entry, added.extend)
-    assert all(registry.async_get(e.entity_id) is None for e in retired)
-    assert registry.async_get(current.entity_id).unique_id == current.unique_id
-    assert registry.async_get(untouched.entity_id) is not None
-    assert all(
-        e._sensor_type not in {"tariff_day_usage", "tariff_night_usage"} for e in added
-    )
-    assert (
-        next(e for e in added if e._sensor_type == "plan_anytime_rate").unique_id
-        == current.unique_id
-    )
+    by_meter = {}
+    for entity in added:
+        by_meter.setdefault(entity._service_id, set()).add(entity._sensor_type)
+    peak = {"plan_peak_rate", "plan_off_peak_rate", "latest_daily_peak_usage", "latest_daily_off_peak_cost"}
+    day_night = {"plan_day_rate", "plan_night_rate"}
+    assert peak <= by_meter["flex"] and not day_night & by_meter["flex"]
+    assert day_night <= by_meter["daynight"] and not peak & by_meter["daynight"]
+    assert peak | day_night | {"tariff_period"} <= by_meter["unknown"]
+    assert "tariff_period" not in by_meter["flex"] | by_meter["daynight"]
+    assert all("plan_anytime_rate" in by_meter[s.service_id] for s in services)

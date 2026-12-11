@@ -168,8 +168,10 @@ def test_secondary_name_says_icp_token() -> None:
 
 
 def test_icp_scoped_sensor_set_count() -> None:
-    """ICP_SCOPED_SENSOR_TYPES must contain the original 14 plus 6 tariff/diagnostic keys."""
-    assert len(ICP_SCOPED_SENSOR_TYPES) == 20
+    """ICP_SCOPED_SENSOR_TYPES: the original 14 plus 12 tariff/diagnostic keys
+    (day/night and peak/off-peak rates, peak/off-peak daily usage and cost,
+    tariff period, and three reading diagnostics)."""
+    assert len(ICP_SCOPED_SENSOR_TYPES) == 26
 
 
 def test_account_scoped_sensors_excluded_from_icp_set() -> None:
