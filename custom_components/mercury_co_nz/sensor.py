@@ -134,6 +134,24 @@ class MercurySensor(CoordinatorEntity, SensorEntity):
     # `_attr_name` repeats the device-name prefix.
     _attr_has_entity_name = True
 
+    # Issue #37: these attributes feed the dashboard cards, which read the live
+    # state, so they don't need to be in the recorder. Recorded together they
+    # pushed the chart sensors past the recorder's 16 KB cap, and above the cap
+    # the recorder drops ALL attributes, unit_of_measurement included, which
+    # suppresses long-term statistics.
+    _unrecorded_attributes = frozenset({
+        "daily_usage_history",
+        "hourly_usage_history",
+        "monthly_usage_history",
+        "recent_temperatures",
+        "weekly_usage_history",
+        "weekly_notes",
+        "gas_monthly_usage_history",
+        "bill_statement_details",
+        "content_disclaimer_text",
+        "content_monthly_summary_description",
+    })
+
     def __init__(
         self,
         coordinator: MercuryDataUpdateCoordinator,
@@ -313,15 +331,13 @@ class MercurySensor(CoordinatorEntity, SensorEntity):
             return self._icp_value("plan_anytime_rate")
         if self._sensor_type in TARIFF_SENSOR_TYPES:
             return self._icp_value(self._sensor_type)
+        # Issue #38: missing data is unknown (None), never 0. A false 0 on a
+        # total/total_increasing sensor looks like a meter reset, and the
+        # recorder then counts the next real value again in long-term
+        # statistics. The unit stays on the entity either way.
         if not self.coordinator.data:
-            _LOGGER.debug("🔍 Sensor %s: No coordinator data available, using default", self._sensor_type)
-            # Return appropriate default based on sensor unit to maintain consistency
-            sensor_config = SENSOR_TYPES.get(self._sensor_type, {})
-            unit = sensor_config.get("unit")
-            if unit in ["kWh", "$", "°C", "days", "%"]:
-                return 0
-            else:
-                return None
+            _LOGGER.debug("Sensor %s: no coordinator data yet; state unknown", self._sensor_type)
+            return None
 
         # v2.0.0: ICP-scoped non-primary sensors read from icp_<token>_<key>
         # in coordinator.data. Account-scoped or primary-ICP sensors read
@@ -337,41 +353,11 @@ class MercurySensor(CoordinatorEntity, SensorEntity):
             raw_value = self.coordinator.data.get(self._sensor_type)
         _LOGGER.debug("🔍 Sensor %s: Raw value = %s (type: %s)", self._sensor_type, raw_value, type(raw_value))
 
-        # If raw_value is None, log for debugging and return appropriate default
+        # Missing value (e.g. that endpoint failed this cycle): unknown, not 0.
+        # See issue #38 above. The coordinator already logs which fetch failed.
         if raw_value is None:
-            # For sensors with units, return 0 instead of None to maintain unit consistency
-            sensor_config = SENSOR_TYPES.get(self._sensor_type, {})
-            unit = sensor_config.get("unit")
-
-            if unit in ["kWh", "$", "°C", "days", "%"]:
-                # Return 0 for numeric sensors to maintain unit consistency
-                _LOGGER.warning("🔧 Sensor %s (unit: %s) has None value, returning 0. Entity unit: %s. Available keys: %s",
-                              self._sensor_type, unit, self._attr_native_unit_of_measurement,
-                              list(self.coordinator.data.keys())[:10])
-
-                # Additional debugging: categorize the available keys to help diagnose the issue
-                if self.coordinator.data:
-                    available_keys = list(self.coordinator.data.keys())
-                    bill_keys = [k for k in available_keys if k.startswith('bill_')]
-                    monthly_keys = [k for k in available_keys if k.startswith('monthly_')]
-                    content_keys = [k for k in available_keys if k.startswith('content_')]
-                    usage_keys = [k for k in available_keys if not k.startswith(('bill_', 'monthly_', 'content_'))]
-
-                    _LOGGER.info("🔍 Data analysis for sensor %s:", self._sensor_type)
-                    _LOGGER.info("   📊 Usage keys (%d): %s", len(usage_keys), usage_keys[:5])
-                    _LOGGER.info("   💳 Bill keys (%d): %s", len(bill_keys), bill_keys[:5])
-                    _LOGGER.info("   📅 Monthly keys (%d): %s", len(monthly_keys), monthly_keys[:3])
-                    _LOGGER.info("   📄 Content keys (%d): %s", len(content_keys), content_keys[:3])
-
-                    if not usage_keys and self._sensor_type in ['total_usage', 'energy_usage', 'current_bill', 'latest_daily_usage', 'latest_daily_cost', 'average_temperature', 'current_temperature', 'hourly_usage', 'monthly_usage']:
-                        _LOGGER.error("❌ DIAGNOSIS: Usage API call failed - no usage data keys found in coordinator data")
-                        _LOGGER.error("❌ This means get_usage_data() returned empty or failed")
-
-                return 0
-            else:
-                # Return None for sensors without units (text sensors, etc.)
-                _LOGGER.debug("Sensor %s (no unit) has None value, returning None", self._sensor_type)
-                return None
+            _LOGGER.debug("Sensor %s: no value this cycle; state unknown", self._sensor_type)
+            return None
 
         # Handle complex data types that shouldn't be sensor states
         if self._sensor_type in ["weekly_usage_history", "weekly_notes"]:

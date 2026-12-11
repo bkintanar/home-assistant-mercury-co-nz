@@ -368,3 +368,153 @@ def test_v1_6_1_device_name_no_longer_includes_email() -> None:
     assert "@" not in info["name"]
     # Identifier tuple keeps email so the device is uniquely keyed.
     assert info["identifiers"] == {("mercury_co_nz", "test@example.com")}
+
+
+# ----------------------------------------------------------------------------
+# v2.1.3 — issue #37: chart history kept out of the recorder
+# ----------------------------------------------------------------------------
+
+# Every attribute the dashboard cards read from the live state. None of them
+# need recorder history.
+CHART_HISTORY_ATTRIBUTES = (
+    "daily_usage_history",
+    "hourly_usage_history",
+    "monthly_usage_history",
+    "recent_temperatures",
+    "weekly_usage_history",
+    "weekly_notes",
+    "gas_monthly_usage_history",
+    "bill_statement_details",
+    "content_disclaimer_text",
+    "content_monthly_summary_description",
+)
+
+
+def _coordinator_with_issue_37_payload():
+    """Synthetic data sized like the #37 report: the chart sensors measured
+    ~18.7 KB, with monthly_usage_history alone ~5.4 KB and weekly ~1 KB."""
+    coord = _coordinator_with_synthetic_data()
+    coord.data["monthly_usage_history"] = [
+        {
+            "date": f"2026-{i:02d}-01T00:00:00+13:00",
+            "consumption": 350.123,
+            "cost": 95.55,
+            "free_power": False,
+            "invoice_from": f"2026-{i:02d}-01T00:00:00+13:00",
+            "invoice_to": f"2026-{i:02d}-28T00:00:00+13:00",
+            "is_estimated": False,
+            "read_type": "actual",
+            "average_daily_consumption": 11.678,
+            "average_daily_cost": 3.185,
+            "billing_period_days": 28,
+            "note": "Typical month for a household of this size in this region.",
+        }
+        for i in range(1, 13)
+    ]
+    coord.data["weekly_usage_history"] = [
+        {"date": f"2026-11-{d:02d}T00:00:00+13:00", "consumption": 12.3, "cost": 3.4,
+         "free_power": False, "is_estimated": False}
+        for d in range(16, 23)
+    ]
+    coord.data["weekly_notes"] = ["Your usage was 5% lower than last week."]
+    coord.data["bill_statement_details"] = [
+        {"line_item": "Electricity", "amount": 123.45},
+        {"line_item": "Daily fixed charge", "amount": 30.0},
+    ]
+    coord.data["content_disclaimer_text"] = "Disclaimer text. " * 20
+    coord.data["content_monthly_summary_description"] = "Description text. " * 10
+    coord.data["monthly_usage_cost"] = 95.55
+    coord.data["weekly_usage_cost"] = 23.8
+    coord.data["last_updated"] = "2026-11-25T10:00:00"
+    return coord
+
+
+def _recorded(sensor: MercurySensor) -> dict:
+    """The attributes HA's recorder would store for this sensor.
+
+    Reads HA's own merged exclusion set (Entity.__combined_unrecorded_attributes),
+    so a misspelt class attribute name would fail this test.
+    """
+    excluded = sensor._Entity__combined_unrecorded_attributes
+    return {k: v for k, v in sensor.extra_state_attributes.items() if k not in excluded}
+
+
+@pytest.mark.parametrize("sensor_type", ["energy_usage", "total_usage", "current_bill"])
+def test_issue_37_payload_exceeds_cap_when_fully_recorded(sensor_type: str) -> None:
+    """Sanity check that the fixture reproduces #37: all attributes together
+    are over the recorder cap. The live state still carries all of them."""
+    sensor = MercurySensor(
+        _coordinator_with_issue_37_payload(), sensor_type, DEFAULT_NAME,
+        "test@example.com", MagicMock(),
+    )
+    assert len(json.dumps(sensor.extra_state_attributes)) > RECORDER_ATTRS_LIMIT
+
+
+@pytest.mark.parametrize("sensor_type", ["energy_usage", "total_usage", "current_bill"])
+def test_issue_37_recorded_attributes_under_safety_budget(sensor_type: str) -> None:
+    """What the recorder stores must stay well under its 16 KB cap, or it
+    drops every attribute (unit_of_measurement included)."""
+    sensor = MercurySensor(
+        _coordinator_with_issue_37_payload(), sensor_type, DEFAULT_NAME,
+        "test@example.com", MagicMock(),
+    )
+    recorded = _recorded(sensor)
+    assert len(json.dumps(recorded)) < SAFETY_BUDGET
+    for key in CHART_HISTORY_ATTRIBUTES:
+        assert key not in recorded, f"{key} would still be recorded"
+
+
+def test_issue_37_live_state_keeps_chart_history() -> None:
+    """The cards read the live state, so the history must still be there."""
+    sensor = MercurySensor(
+        _coordinator_with_issue_37_payload(), "energy_usage", DEFAULT_NAME,
+        "test@example.com", MagicMock(),
+    )
+    attrs = sensor.extra_state_attributes
+    for key in ("daily_usage_history", "hourly_usage_history",
+                "monthly_usage_history", "recent_temperatures",
+                "weekly_usage_history"):
+        assert attrs.get(key), f"live state lost {key}"
+
+
+def test_issue_37_gas_history_not_recorded() -> None:
+    sensor = _make_sensor("gas_monthly_usage")
+    assert "gas_monthly_usage_history" in sensor._Entity__combined_unrecorded_attributes
+
+
+# ----------------------------------------------------------------------------
+# v2.1.3 — issue #38: missing values are unknown, never 0
+# ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sensor_type",
+    ["energy_usage", "current_bill", "bill_balance", "current_temperature",
+     "monthly_usage_consumption"],
+)
+def test_issue_38_missing_value_is_unknown_not_zero(sensor_type: str) -> None:
+    """A key missing after a failed fetch must be unknown (None). A false 0 on
+    a total/total_increasing sensor reads as a meter reset to the recorder."""
+    coord = MagicMock()
+    coord.data = {"plan_current_plan_name": "Anytime"}  # data present, key missing
+    coord.last_update_success = True
+    sensor = MercurySensor(coord, sensor_type, DEFAULT_NAME, "test@example.com", MagicMock())
+    assert sensor.native_value is None
+    # The unit is unchanged, so state rows keep their unit while unknown.
+    assert sensor.native_unit_of_measurement is not None
+
+
+def test_issue_38_no_coordinator_data_is_unknown_not_zero() -> None:
+    coord = MagicMock()
+    coord.data = {}
+    coord.last_update_success = True
+    sensor = MercurySensor(coord, "energy_usage", DEFAULT_NAME, "test@example.com", MagicMock())
+    assert sensor.native_value is None
+
+
+def test_issue_38_real_zero_is_still_zero() -> None:
+    coord = MagicMock()
+    coord.data = {"energy_usage": 0}
+    coord.last_update_success = True
+    sensor = MercurySensor(coord, "energy_usage", DEFAULT_NAME, "test@example.com", MagicMock())
+    assert sensor.native_value == 0

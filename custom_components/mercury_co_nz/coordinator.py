@@ -12,6 +12,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
@@ -27,6 +28,29 @@ from .mercury_api import MercuryAPI
 from .statistics import MercuryStatisticsImporter, _sanitize_for_key
 
 _LOGGER = logging.getLogger(__name__)
+
+# Issue #39: the daily/hourly history caches live in HA's private .storage
+# directory. Before v2.1.3 they were written to <config>/www/, which HA serves
+# WITHOUT authentication at /local/. Keys stay account-agnostic, matching the
+# old shared files.
+DAILY_HISTORY_STORE_KEY = f"{DOMAIN}_daily_history"
+HOURLY_HISTORY_STORE_KEY = f"{DOMAIN}_hourly_history"
+_HISTORY_STORE_VERSION = 1
+LEGACY_DAILY_WWW_FILE = "mercury_daily.json"
+LEGACY_HOURLY_WWW_FILE = "mercury_hourly.json"
+
+
+def _read_legacy_history_file(path: str) -> tuple[bool, dict[str, Any] | None]:
+    """Return (exists, parsed JSON or None if unreadable). Runs in the executor."""
+    if not os.path.exists(path):
+        return False, None
+    try:
+        with open(path, "r", encoding="utf-8") as legacy_file:
+            data = json.load(legacy_file)
+        return True, data if isinstance(data, dict) else None
+    except (OSError, ValueError) as err:
+        _LOGGER.warning("Could not read legacy history file %s: %s", path, err)
+        return True, None
 
 
 class MercuryDataUpdateCoordinator(DataUpdateCoordinator):
@@ -72,6 +96,14 @@ class MercuryDataUpdateCoordinator(DataUpdateCoordinator):
         self.applied_tariff_options = dict(config_entry.options.get(CONF_TARIFF_SCHEDULES, {}))
         self._tariff_histories = {}
 
+        self._daily_store: Store = Store(
+            hass, _HISTORY_STORE_VERSION, DAILY_HISTORY_STORE_KEY
+        )
+        self._hourly_store: Store = Store(
+            hass, _HISTORY_STORE_VERSION, HOURLY_HISTORY_STORE_KEY
+        )
+        self._legacy_www_files_checked: bool = False
+
         super().__init__(
             hass,
             _LOGGER,
@@ -90,8 +122,7 @@ class MercuryDataUpdateCoordinator(DataUpdateCoordinator):
             if usage_data:
                 _LOGGER.info("✅ Usage data contains %d keys: %s", len(usage_data), list(usage_data.keys()))
             else:
-                _LOGGER.error("❌ No usage data received - this is the root cause of sensor None values")
-                _LOGGER.error("❌ Sensors will return 0 instead of actual usage values")
+                _LOGGER.error("❌ No usage data received; usage sensors will be unknown this cycle")
 
             _LOGGER.info("💳 Fetching bill summary data...")
             bill_data = await self.api.get_bill_summary()
@@ -230,13 +261,16 @@ class MercuryDataUpdateCoordinator(DataUpdateCoordinator):
             _LOGGER.info("📊 Fresh API data: %d days usage, %d days temperature, %d hours hourly",
                         daily_data_count, temp_data_count, hourly_data_count)
 
-            # 🎯 Store daily data in JSON file for dynamic graphs (this accumulates historical data)
+            # Issue #39: move pre-v2.1.3 caches out of the public www/ folder.
+            await self._async_migrate_legacy_www_files()
+
+            # 🎯 Accumulate daily history in private storage (charts + statistics)
             await self._store_daily_data_json(combined_data)
 
-            # 🕐 Store hourly data in JSON file for 7-day history (this accumulates historical data)
+            # 🕐 Accumulate hourly history in private storage
             await self._store_hourly_data_json(combined_data)
 
-            # Load extended historical data to expose via sensors (cumulative from JSON file)
+            # Load extended historical data to expose via sensors (cumulative from storage)
             extended_data = await self._load_extended_historical_data()
             if extended_data:
                 # Update the combined data with extended history (accumulated over time)
@@ -479,37 +513,61 @@ class MercuryDataUpdateCoordinator(DataUpdateCoordinator):
 
         return slice_data
 
+    async def _async_migrate_legacy_www_files(self) -> None:
+        """Move pre-v2.1.3 history caches out of <config>/www/ (issue #39).
+
+        Files in www/ are served at /local/ without authentication. Copy each
+        legacy file into private storage (unless storage already has data),
+        then delete it. Runs once per coordinator; failures are logged and
+        never block the update.
+        """
+        if self._legacy_www_files_checked:
+            return
+        self._legacy_www_files_checked = True
+
+        www_dir = os.path.join(self.hass.config.config_dir, "www")
+        for store, filename in (
+            (self._daily_store, LEGACY_DAILY_WWW_FILE),
+            (self._hourly_store, LEGACY_HOURLY_WWW_FILE),
+        ):
+            path = os.path.join(www_dir, filename)
+            try:
+                exists, legacy = await self.hass.async_add_executor_job(
+                    _read_legacy_history_file, path
+                )
+                if not exists:
+                    continue
+                if legacy is not None and await store.async_load() is None:
+                    legacy.get("meta", {}).pop("endpoint", None)
+                    await store.async_save(legacy)
+                    _LOGGER.info(
+                        "Mercury CO NZ: moved %s into private storage", filename
+                    )
+                await self.hass.async_add_executor_job(os.remove, path)
+                _LOGGER.warning(
+                    "Mercury CO NZ: removed www/%s. It was publicly readable "
+                    "at /local/%s; history now lives in private storage.",
+                    filename,
+                    filename,
+                )
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.error(
+                    "Mercury CO NZ: could not move www/%s out of the public "
+                    "folder; delete it manually: %s",
+                    filename,
+                    err,
+                )
+
     async def _store_hourly_data_json(self, data: dict[str, Any]) -> None:
-        """Store cumulative hourly usage data in JSON file (matches daily 180-day retention)."""
+        """Store cumulative hourly usage data in private storage (180-day retention)."""
         if not data or 'hourly_usage_history' not in data:
             _LOGGER.debug("No hourly usage history to store")
             return
 
         try:
-            # Create www directory if it doesn't exist
-            www_dir = os.path.join(self.hass.config.config_dir, "www")
-
-            def ensure_www_dir():
-                os.makedirs(www_dir, exist_ok=True)
-
-            await asyncio.get_event_loop().run_in_executor(None, ensure_www_dir)
-
-            json_file = os.path.join(www_dir, "mercury_hourly.json")
-
             # Load existing hourly data to preserve history beyond what API provides
-            existing_hourly_data = {}
-
-            def load_existing_hourly_data():
-                if os.path.exists(json_file):
-                    try:
-                        with open(json_file, 'r') as f:
-                            existing_json = json.load(f)
-                            return existing_json.get('hourly_usage', {})
-                    except Exception as e:
-                        _LOGGER.warning("Could not load existing hourly data: %s", e)
-                return {}
-
-            existing_hourly_data = await asyncio.get_event_loop().run_in_executor(None, load_existing_hourly_data)
+            existing_json = await self._hourly_store.async_load() or {}
+            existing_hourly_data = existing_json.get('hourly_usage', {})
 
             # Merge new data with existing data (new data takes precedence)
             hourly_data = existing_hourly_data.copy()  # Start with existing
@@ -587,56 +645,28 @@ class MercuryDataUpdateCoordinator(DataUpdateCoordinator):
                     "integration": "mercury_co_nz",
                     "retention_days": STATISTICS_HOURLY_RETENTION_DAYS,
                     "retention_hours": STATISTICS_HOURLY_RETENTION_DAYS * 24,
-                    "endpoint": "http://localhost:8123/local/mercury_hourly.json"
                 }
             }
 
-            # Write JSON file
-            def write_json():
-                with open(json_file, 'w') as f:
-                    json.dump(json_data, f, indent=2, ensure_ascii=False)
+            await self._hourly_store.async_save(json_data)
 
-            await asyncio.get_event_loop().run_in_executor(None, write_json)
-
-            _LOGGER.info("✅ Stored hourly data in JSON: %d hours, %.2f kWh total (7-day retention)",
+            _LOGGER.info("✅ Stored hourly history: %d hours, %.2f kWh total",
                         num_hours, total_consumption)
-            _LOGGER.debug("JSON endpoint available at: http://localhost:8123/local/mercury_hourly.json")
 
         except Exception as e:
-            _LOGGER.error("❌ Failed to store hourly data JSON: %s", e)
+            _LOGGER.error("❌ Failed to store hourly history: %s", e)
 
     async def _store_daily_data_json(self, data: dict[str, Any]) -> None:
-        """Store cumulative daily usage data in JSON file for dynamic graphs."""
+        """Store cumulative daily usage data in private storage for charts."""
         if not data or 'daily_usage_history' not in data:
             _LOGGER.debug("No daily usage history to store")
             return
 
         try:
-            # Create www directory if it doesn't exist
-            www_dir = os.path.join(self.hass.config.config_dir, "www")
-
-            def ensure_www_dir():
-                os.makedirs(www_dir, exist_ok=True)
-
-            await asyncio.get_event_loop().run_in_executor(None, ensure_www_dir)
-
-            json_file = os.path.join(www_dir, "mercury_daily.json")
-
             # Load existing data to preserve history beyond 14 days
-            existing_daily_data = {}
-            existing_temp_data = {}
-
-            def load_existing_data():
-                if os.path.exists(json_file):
-                    try:
-                        with open(json_file, 'r') as f:
-                            existing_json = json.load(f)
-                            return existing_json.get('daily_usage', {}), existing_json.get('temperature', {})
-                    except Exception as e:
-                        _LOGGER.warning("Could not load existing data: %s", e)
-                return {}, {}
-
-            existing_daily_data, existing_temp_data = await asyncio.get_event_loop().run_in_executor(None, load_existing_data)
+            existing_json = await self._daily_store.async_load() or {}
+            existing_daily_data = existing_json.get('daily_usage', {})
+            existing_temp_data = existing_json.get('temperature', {})
 
             # Merge new data with existing data (new data takes precedence)
             daily_data = existing_daily_data.copy()  # Start with existing
@@ -708,108 +738,79 @@ class MercuryDataUpdateCoordinator(DataUpdateCoordinator):
                 "meta": {
                     "source": "mercury_energy_api",
                     "integration": "mercury_co_nz",
-                    "endpoint": "http://localhost:8123/local/mercury_daily.json"
                 }
             }
 
-            # Write JSON file
-            def write_json():
-                with open(json_file, 'w') as f:
-                    json.dump(json_data, f, indent=2, ensure_ascii=False)
+            await self._daily_store.async_save(json_data)
 
-            await asyncio.get_event_loop().run_in_executor(None, write_json)
-
-            _LOGGER.info("✅ Stored daily data in JSON: %d days, %.2f kWh total",
+            _LOGGER.info("✅ Stored daily history: %d days, %.2f kWh total",
                         num_days, total_consumption)
-            _LOGGER.debug("JSON endpoint available at: http://localhost:8123/local/mercury_daily.json")
 
         except Exception as e:
-            _LOGGER.error("❌ Failed to store daily data JSON: %s", e)
+            _LOGGER.error("❌ Failed to store daily history: %s", e)
 
     async def _load_extended_hourly_data(self) -> dict[str, Any]:
-        """Load extended hourly data from JSON file (matches daily 180-day retention)."""
+        """Load extended hourly history from private storage (180-day retention)."""
         try:
-            www_dir = os.path.join(self.hass.config.config_dir, "www")
-            json_file = os.path.join(www_dir, "mercury_hourly.json")
-
-            def load_data():
-                if os.path.exists(json_file):
-                    try:
-                        with open(json_file, 'r') as f:
-                            json_data = json.load(f)
-
-                        # Convert hourly_usage dict to list format for sensors
-                        hourly_usage = json_data.get('hourly_usage', {})
-                        hourly_list = []
-                        for datetime_key in sorted(hourly_usage.keys()):
-                            hour_data = hourly_usage[datetime_key]
-                            hourly_list.append({
-                                'datetime': hour_data['timestamp'],  # Full timestamp
-                                'date': hour_data['timestamp'],     # Also add 'date' for compatibility
-                                'consumption': hour_data['consumption'],
-                                'cost': hour_data['cost']
-                            })
-
-                        return {
-                            'extended_hourly_usage_history': hourly_list,
-                            'total_historical_hours': len(hourly_list)
-                        }
-                    except Exception as e:
-                        _LOGGER.warning("Could not load extended hourly data: %s", e)
-
+            json_data = await self._hourly_store.async_load()
+            if not json_data:
                 return {}
 
-            return await asyncio.get_event_loop().run_in_executor(None, load_data)
+            # Convert hourly_usage dict to list format for sensors
+            hourly_usage = json_data.get('hourly_usage', {})
+            hourly_list = []
+            for datetime_key in sorted(hourly_usage.keys()):
+                hour_data = hourly_usage[datetime_key]
+                hourly_list.append({
+                    'datetime': hour_data['timestamp'],  # Full timestamp
+                    'date': hour_data['timestamp'],     # Also add 'date' for compatibility
+                    'consumption': hour_data['consumption'],
+                    'cost': hour_data['cost']
+                })
+
+            return {
+                'extended_hourly_usage_history': hourly_list,
+                'total_historical_hours': len(hourly_list)
+            }
 
         except Exception as e:
             _LOGGER.error("Error loading extended hourly data: %s", e)
             return {}
 
     async def _load_extended_historical_data(self) -> dict[str, Any]:
-        """Load extended historical data from JSON file to expose via sensors."""
+        """Load extended daily history from private storage to expose via sensors."""
         try:
-            www_dir = os.path.join(self.hass.config.config_dir, "www")
-            json_file = os.path.join(www_dir, "mercury_daily.json")
-
-            def load_data():
-                if os.path.exists(json_file):
-                    try:
-                        with open(json_file, 'r') as f:
-                            json_data = json.load(f)
-
-                        # Convert daily_usage dict to list format for sensors
-                        daily_usage = json_data.get('daily_usage', {})
-                        daily_list = []
-                        for date_key in sorted(daily_usage.keys()):
-                            day_data = daily_usage[date_key]
-                            daily_list.append({
-                                'date': day_data['timestamp'],  # Full timestamp
-                                'consumption': day_data['consumption'],
-                                'cost': day_data['cost'],
-                                'free_power': day_data.get('free_power', False)
-                            })
-
-                        # Convert temperature dict to list format
-                        temperature_data = json_data.get('temperature', {})
-                        temp_list = []
-                        for date_key in sorted(temperature_data.keys()):
-                            temp_data = temperature_data[date_key]
-                            temp_list.append({
-                                'date': temp_data['timestamp'],  # Full timestamp
-                                'temp': temp_data['temperature']
-                            })
-
-                        return {
-                            'extended_daily_usage_history': daily_list,
-                            'extended_temperature_history': temp_list,
-                            'total_historical_days': len(daily_list)
-                        }
-                    except Exception as e:
-                        _LOGGER.warning("Could not load extended historical data: %s", e)
-
+            json_data = await self._daily_store.async_load()
+            if not json_data:
                 return {}
 
-            return await asyncio.get_event_loop().run_in_executor(None, load_data)
+            # Convert daily_usage dict to list format for sensors
+            daily_usage = json_data.get('daily_usage', {})
+            daily_list = []
+            for date_key in sorted(daily_usage.keys()):
+                day_data = daily_usage[date_key]
+                daily_list.append({
+                    'date': day_data['timestamp'],  # Full timestamp
+                    'consumption': day_data['consumption'],
+                    'cost': day_data['cost'],
+                    'free_power': day_data.get('free_power', False)
+                })
+
+            # Convert temperature dict to list format
+            temperature_data = json_data.get('temperature', {})
+            temp_list = []
+            for date_key in sorted(temperature_data.keys()):
+                temp_data = temperature_data[date_key]
+                temp_list.append({
+                    'date': temp_data['timestamp'],  # Full timestamp
+                    'temp': temp_data['temperature']
+                })
+
+            return {
+                'extended_daily_usage_history': daily_list,
+                'extended_temperature_history': temp_list,
+                'total_historical_days': len(daily_list)
+            }
 
         except Exception as e:
             _LOGGER.error("Error loading extended historical data: %s", e)

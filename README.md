@@ -330,6 +330,8 @@ name: Daily Usage
 > - `sensor.mercury_nz_current_bill_7_days`
 >
 > Other sensors (billing info, dates, etc.) have minimal attributes to optimize database performance.
+>
+> The chart history attributes are on the live state only. Since v2.1.3 they are not written to the recorder, so they don't appear in an entity's attribute history.
 
 ### Advanced Card with Navigation
 
@@ -528,6 +530,12 @@ are categorical strings, not measurements. HA's Statistics tab is a
 recorder-side feature for numeric sensors only; this is by design.
 
 ### Unit Warnings After Upgrading to v1.2.3 or Later
+
+> **v2.1.3:** if these warnings keep appearing (every few minutes, together with
+> `State attributes for sensor.mercury_nz_… exceed maximum size of 16384 bytes`),
+> the cap was being exceeded again by v1.2.3–v2.1.2 (#37). v2.1.3 keeps the chart
+> history out of the recorder, which fixes the cause. Do the quick fix below
+> once after upgrading.
 
 If you see warnings like:
 

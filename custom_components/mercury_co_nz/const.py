@@ -426,6 +426,10 @@ STATISTICS_BACKFILL_DAYS: Final[int] = 180  # matches the daily JSON retention c
 STATISTICS_HOURLY_RETENTION_DAYS: Final[int] = 180  # hourly cache retention; matches daily cap so Energy Dashboard hourly profile spans the same window
 STATISTICS_FAILURE_NOTIFICATION_THRESHOLD: Final[int] = 3  # consecutive failures before user-visible notification
 STATISTICS_FAILURE_BACKOFF_THRESHOLD: Final[int] = 12  # consecutive failures (≈1 hour) before stopping retries
+# Issue #38: on a first run with no locked statistics ID, wait this many
+# cycles (≈1 hour) for Mercury's account ID before falling back to the
+# email-hash ID. A short outage must not pin the fallback permanently.
+STATISTICS_ACCOUNT_ID_WAIT_CYCLES: Final[int] = 12
 
 # Chart attribute size limits (issue #4)
 # HA recorder caps state_attributes at 16384 bytes; oversize attrs are DROPPED
