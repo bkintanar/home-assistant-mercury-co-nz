@@ -328,6 +328,61 @@ class MercuryStatisticsImporter:
         return utc.replace(minute=0, second=0, microsecond=0)
 
     @staticmethod
+    def _apply_daily_totals(
+        buckets: dict[datetime, tuple[float, float]],
+        daily_records: list[dict[str, Any]],
+        cutoff_ts: float,
+    ) -> None:
+        """Make each hourly day add up to Mercury's own daily total.
+
+        Mercury's hourly cost leaves out the daily fixed charge, and the first
+        day of a fetch can miss an hour. The difference is spread evenly over
+        the day. Imported slots are never revised, so a recent day that has no
+        daily total yet, or is still filling up, is held back (with every later
+        day) until a following update.
+        """
+        nz = ZoneInfo(NZ_TIMEZONE)
+        totals: dict[Any, tuple[float, float]] = {}
+        for record in daily_records or []:
+            try:
+                day = datetime.fromisoformat(record["date"].replace("Z", "+00:00")).date()
+                totals[day] = (float(record["consumption"]), float(record["cost"]))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+        by_day: dict[Any, list[datetime]] = {}
+        for slot in buckets:
+            by_day.setdefault(slot.astimezone(nz).date(), []).append(slot)
+        hold_from = datetime.now(nz).date() - timedelta(days=7)
+        for day in sorted(by_day):
+            start = datetime(day.year, day.month, day.day, tzinfo=nz)
+            end = (start + timedelta(days=1)).astimezone(timezone.utc)
+            slot, slots = start.astimezone(timezone.utc), []
+            while slot < end:
+                slots.append(slot)
+                slot += timedelta(hours=1)
+            if slots[-1].timestamp() <= cutoff_ts:
+                continue
+            missing = [s for s in slots if s not in buckets]
+            kwh = sum(buckets[s][0] for s in slots if s in buckets)
+            cost = sum(buckets[s][1] for s in slots if s in buckets)
+            total = totals.get(day)
+            if total is None or (missing and total[0] - kwh < 0.01):
+                if day >= hold_from:
+                    for s in [s for s in buckets if s >= slots[0]]:
+                        del buckets[s]
+                    return
+                if total is None:
+                    continue
+            for s in missing:
+                buckets[s] = (max(total[0] - kwh, 0.0) / len(missing), 0.0)
+            extra = total[1] - cost
+            for s in slots:
+                if extra >= 0:
+                    buckets[s] = (buckets[s][0], buckets[s][1] + extra / len(slots))
+                else:  # e.g. a free power day: the daily total wins
+                    buckets[s] = (buckets[s][0], buckets[s][1] * max(total[1], 0.0) / cost)
+
+    @staticmethod
     def _build_hourly_entries(
         daily_records: list[dict[str, Any]],
         hourly_records: list[dict[str, Any]],
@@ -337,9 +392,9 @@ class MercuryStatisticsImporter:
     ) -> tuple[list[StatisticData], list[StatisticData], int]:
         """Build hourly StatisticData entries, preferring real per-hour data.
 
-        Hourly records are consumed verbatim — one input row produces exactly
-        one output entry. Daily records are split across the actual NZ-local
-        hour count (23/24/25, DST-aware) ONLY for NZ-local days not already
+        Hourly records keep their own shape, but each day is brought up to
+        Mercury's daily total (see `_apply_daily_totals`). Daily records are
+        split across the actual NZ-local hour count (23/24/25, DST-aware) ONLY for NZ-local days not already
         covered by the hourly source. Sums are accumulated chronologically
         across the merged set so the series is strictly monotonic regardless
         of which source filled each bucket.
@@ -425,6 +480,9 @@ class MercuryStatisticsImporter:
             while slot < end_utc:
                 buckets.setdefault(slot, (hourly_kwh, hourly_cost))
                 slot += timedelta(hours=1)
+
+        # Runs after the daily split so that a held-back day holds back everything after it.
+        MercuryStatisticsImporter._apply_daily_totals(buckets, daily_records, cutoff_ts)
 
         # 4. Emit chronologically with cumulative sums; skip slots at or
         #    before cutoff (the recorder's cumulative `sum` baseline already
