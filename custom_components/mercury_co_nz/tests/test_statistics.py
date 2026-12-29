@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -218,23 +218,85 @@ def test_hourly_records_emit_one_entry_each() -> None:
     assert cost[2]["sum"] == pytest.approx(0.30)
 
 
-def test_hourly_overrides_daily_for_same_nz_day() -> None:
-    """When hourly covers an NZ day, the daily record for that day is suppressed."""
+def test_hourly_day_is_completed_from_daily_total() -> None:
+    """Hourly readings win, and the daily total fills the hours that are missing."""
     daily = [
         {"date": "2026-04-25T00:00:00", "consumption": 24.0, "cost": 12.0},
         {"date": "2026-04-26T00:00:00", "consumption": 12.0, "cost": 6.0},
     ]
-    # One hourly point inside 2026-04-25 NZ-local day suppresses the whole daily
-    # record for that day; 2026-04-26 still gets the 24-entry split.
     hourly = [
         {"datetime": "2026-04-25T10:00:00+12:00", "consumption": 5.0, "cost": 2.5},
     ]
-    energy, _cost, null = MercuryStatisticsImporter._build_hourly_entries(
+    energy, cost, null = MercuryStatisticsImporter._build_hourly_entries(
         daily, hourly, 0.0, 0.0, -1.0,
     )
     assert null == 0
-    # 1 hourly entry for 2026-04-25 + 24 daily-split entries for 2026-04-26 = 25.
-    assert len(energy) == 25
+    assert len(energy) == 48
+    assert energy[10]["state"] == pytest.approx(5.0)
+    assert energy[23]["sum"] == pytest.approx(24.0)
+    assert cost[23]["sum"] == pytest.approx(12.0)
+    assert energy[-1]["sum"] == pytest.approx(36.0)
+    assert cost[-1]["sum"] == pytest.approx(18.0)
+
+
+def _hours(day: datetime, count: int, kwh: float, cost: float) -> list[dict]:
+    start = day.astimezone(timezone.utc)
+    return [
+        {
+            "datetime": (start + timedelta(hours=i)).astimezone(NZ).isoformat(),
+            "consumption": kwh,
+            "cost": cost,
+        }
+        for i in range(count)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("day", "count"),
+    [
+        (datetime(2026, 5, 15, tzinfo=NZ), 24),
+        (datetime(2026, 4, 5, tzinfo=NZ), 25),
+        (datetime(2026, 9, 27, tzinfo=NZ), 23),
+    ],
+)
+def test_hourly_cost_includes_daily_fixed_charge(day, count) -> None:
+    """Mercury's hourly cost leaves out the fixed charge; its daily cost includes it."""
+    daily = [{"date": day.isoformat(), "consumption": count * 1.0, "cost": 10.0}]
+    energy, cost, _ = MercuryStatisticsImporter._build_hourly_entries(
+        daily, _hours(day, count, 1.0, 0.25), 0.0, 0.0, -1.0
+    )
+    assert len(cost) == count
+    assert energy[-1]["sum"] == pytest.approx(count)
+    assert cost[-1]["sum"] == pytest.approx(10.0)
+
+
+def test_free_power_day_uses_daily_cost() -> None:
+    """A daily cost below the hourly sum wins, without negative hours."""
+    day = datetime(2026, 5, 15, tzinfo=NZ)
+    daily = [{"date": day.isoformat(), "consumption": 24.0, "cost": 3.0}]
+    _, cost, _ = MercuryStatisticsImporter._build_hourly_entries(
+        daily, _hours(day, 24, 1.0, 0.25), 0.0, 0.0, -1.0
+    )
+    assert cost[-1]["sum"] == pytest.approx(3.0)
+    assert min(c["state"] for c in cost) >= 0
+
+
+@pytest.mark.parametrize("hours, daily_total", [(24, None), (10, 10.0)])
+def test_unfinished_recent_day_is_held_back(hours, daily_total) -> None:
+    """Imported hours are never revised, so wait for the day's final total."""
+    today = datetime.now(NZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    done, recent = today - timedelta(days=3), today - timedelta(days=2)
+    # 23 or 25 when the finished day is a daylight saving change
+    full = round((done + timedelta(days=1)).timestamp() - done.timestamp()) // 3600
+    daily = [{"date": done.isoformat(), "consumption": full * 1.0, "cost": 10.0}]
+    if daily_total is not None:
+        daily.append({"date": recent.isoformat(), "consumption": daily_total, "cost": 6.0})
+    hourly = _hours(done, full, 1.0, 0.25) + _hours(recent, hours, 1.0, 0.25)
+    energy, cost, _ = MercuryStatisticsImporter._build_hourly_entries(
+        daily, hourly, 0.0, 0.0, -1.0
+    )
+    assert energy[-1]["start"] < recent.astimezone(timezone.utc)
+    assert cost[-1]["sum"] == pytest.approx(10.0)
 
 
 def test_daily_only_path_unchanged_when_no_hourly() -> None:
